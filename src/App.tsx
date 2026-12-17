@@ -1,4 +1,18 @@
-import { useMemo, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useState, type ReactNode } from "react"
+
+import {
+  ApiError,
+  createContract,
+  createInvoice,
+  deleteInvoice,
+  getAllContracts,
+  getCurrentUser,
+  getAllInvoices,
+  type ContractResponse,
+  type InvoiceResponse,
+  type UserProfileResponse,
+  updateInvoice,
+} from "./api"
 
 import mdtLogo from "./assets/mdt-logo.jpg"
 
@@ -6,9 +20,13 @@ import RegisterPage from "./components/Register/RegisterPage"
 
 import LoginPage from "./components/Login/LoginPage"
 
+import ProfilePage from "./components/Profile/ProfilePage"
+
+import ResetPasswordPage from "./components/Profile/ResetPasswordPage"
+
 type IconName = "arrow" | "bell" | "calendar" | "chart" | "check" | "close" | "file" | "home" | "logout" | "more" | "plus" | "search" | "user" | "wallet"
 
-function Icon({ name, size = 20 }: { name: IconName size?: number }) {
+function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
   const paths: Record<IconName, ReactNode> = {
     arrow: <path d="m9 18 6-6-6-6" />,
 
@@ -109,12 +127,14 @@ function Icon({ name, size = 20 }: { name: IconName size?: number }) {
   )
 }
 
-type Tab = "Dashboard" | "Contracts" | "Invoices"
+type Tab = "Dashboard" | "Contracts" | "Invoices" | "Profile"
 
 type RecordStatus = "Активен" | "Завршен" | "На проверка" | "Одобрен" | "Платена"
 
 interface Contract {
   id: string
+
+  backendId?: number
 
   supplier: string
 
@@ -131,6 +151,8 @@ interface Contract {
 
 interface Invoice {
   id: string
+
+  backendId?: number
 
   contractId: string
 
@@ -232,6 +254,31 @@ const toDisplayDate = (value: string) => {
   return match ? `${match[3]}.${match[2]}.${match[1]}` : value
 }
 
+const mapApiContract = (contract: ContractResponse): Contract => ({
+  backendId: contract.id,
+  id: `ДОГ-${contract.year}-${String(contract.id).padStart(3, "0")}`,
+  supplier: contract.contractName,
+  subject: contract.contractName,
+  period: `${toDisplayDate(contract.startDate)} – ${toDisplayDate(contract.endDate)}`,
+  value: Number(contract.totalAmount),
+  invoiced: Number(contract.totalAmount) - Number(contract.remainingAmount),
+  status: Number(contract.remainingAmount) === 0 ? "Завршен" : "Активен",
+})
+
+const mapApiInvoice = (invoice: InvoiceResponse): Invoice => {
+  const year = invoice.date.slice(0, 4)
+  return {
+    backendId: invoice.id,
+    id: `ФАК-${year}-${String(invoice.id).padStart(3, "0")}`,
+    contractId: `ДОГ-${year}-${String(invoice.contractId).padStart(3, "0")}`,
+    supplier: invoice.contractName,
+    date: toDisplayDate(invoice.date),
+    dueDate: "Не е внесено",
+    amount: Number(invoice.amount),
+    status: "На проверка",
+  }
+}
+
 function StatusBadge({ status }: { status: RecordStatus }) {
   const tone =
     status === "Активен" || status === "Платена"
@@ -256,16 +303,19 @@ function Button({
   className = "",
   onClick,
   ariaLabel,
+  disabled = false,
 }: {
   children: ReactNode
   className?: string
   onClick?: () => void
   ariaLabel?: string
+  disabled?: boolean
 }) {
   return (
     <button
       aria-label={ariaLabel}
       className={className}
+      disabled={disabled}
       onClick={onClick}
       type="button"
     >
@@ -316,9 +366,20 @@ function Modal({
 }
 
 export default function App() {
+  const isResetPasswordRoute = window.location.pathname === "/reset-password"
+  const passwordResetToken = new URLSearchParams(window.location.search).get(
+    "token",
+  )
+
   const [activeTab, setActiveTab] = useState<Tab>("Dashboard")
 
-  const [authView, setAuthView] = useState<"app" | "login" | "register">("app")
+  const [authView, setAuthView] = useState<"app" | "login" | "register">(() =>
+    localStorage.getItem("budget-api-token") ? "app" : "login",
+  )
+
+  const [userProfile, setUserProfile] = useState<UserProfileResponse | null>(
+    null,
+  )
 
   const [selectedContract, setSelectedContract] = useState<Contract | null>(
     null,
@@ -332,7 +393,20 @@ export default function App() {
 
   const [invoiceModalOpen, setInvoiceModalOpen] = useState(false)
 
+  const [deleteInvoiceId, setDeleteInvoiceId] = useState<Invoice | null>(null)
+
+  const [appError, setAppError] = useState("")
+
+  const [isSaving, setIsSaving] = useState(false)
+
+  const [isLoadingData, setIsLoadingData] = useState(false)
+
   const [query, setQuery] = useState("")
+
+  const [contractYear, setContractYear] = useState("Сите")
+
+  const [contractStatus, setContractStatus] =
+    useState<"Сите" | Contract["status"]>("Сите")
 
   const [invoiceStatus, setInvoiceStatus] =
     useState<"Сите" | Invoice["status"]>("Сите")
@@ -351,16 +425,60 @@ export default function App() {
   const [newContractPeriod, setNewContractPeriod] = useState("")
   const [newContractValue, setNewContractValue] = useState("")
   const [contractFormError, setContractFormError] = useState("")
+  const [newContractDuration, setNewContractDuration] = useState("1")
+  const [newContractYear, setNewContractYear] = useState("2026")
+  const [newContractStartDate, setNewContractStartDate] = useState("")
+  const [newContractEndDate, setNewContractEndDate] = useState("")
 
-  const filteredContracts = useMemo(
-    () =>
-      contracts.filter((item) =>
+  useEffect(() => {
+    if (authView !== "app" || isResetPasswordRoute) return
+
+    setIsLoadingData(true)
+    setUserProfile(null)
+    setContracts([])
+    setInvoices([])
+    Promise.all([getCurrentUser(), getAllContracts(), getAllInvoices()])
+      .then(([profile, apiContracts, apiInvoices]) => {
+        setUserProfile(profile)
+        setContracts(apiContracts.map((contract) => mapApiContract(contract)))
+        setInvoices(apiInvoices.map((invoice) => mapApiInvoice(invoice)))
+        setAppError("")
+      })
+      .catch((error) => {
+        if (
+          error instanceof ApiError &&
+          error.message === "Најавете се за да продолжите."
+        ) {
+          setUserProfile(null)
+          setAuthView("login")
+          return
+        }
+        setAppError(
+          error instanceof Error
+            ? error.message
+            : "Податоците од серверот не се достапни.",
+        )
+      })
+      .finally(() => setIsLoadingData(false))
+  }, [authView, isResetPasswordRoute])
+
+  const filteredContracts = useMemo(() => {
+    const normalizedQuery = query.trim().toLowerCase()
+
+    return contracts.filter((item) => {
+      const matchesText =
+        !normalizedQuery ||
         `${item.id} ${item.supplier} ${item.subject}`
           .toLowerCase()
-          .includes(query.toLowerCase()),
-      ),
-    [query],
-  )
+          .includes(normalizedQuery)
+      const matchesYear =
+        contractYear === "Сите" || item.id.includes(contractYear)
+      const matchesStatus =
+        contractStatus === "Сите" || item.status === contractStatus
+
+      return matchesText && matchesYear && matchesStatus
+    })
+  }, [contractStatus, contractYear, contracts, query])
 
   const filteredInvoices = useMemo(
     () =>
@@ -397,41 +515,57 @@ export default function App() {
     setNewContractSubject("")
     setNewContractPeriod("")
     setNewContractValue("")
+    setNewContractDuration("1")
+    setNewContractYear("2026")
+    setNewContractStartDate("")
+    setNewContractEndDate("")
     setContractFormError("")
   }
 
-  const saveContractDraft = () => {
+  const saveContractDraft = async () => {
     const value = Number(newContractValue.replace(",", "."))
-    const contractNumber = newContractNumber.trim()
+    const duration = Number(newContractDuration)
+    const year = Number(newContractYear)
     if (
-      !contractNumber ||
       !newContractSupplier.trim() ||
-      !newContractSubject.trim() ||
-      !newContractPeriod.trim() ||
       !Number.isFinite(value) ||
       value <= 0 ||
-      contracts.some((contract) => contract.id === contractNumber)
+      !Number.isInteger(duration) ||
+      duration <= 0 ||
+      !Number.isInteger(year) ||
+      !newContractStartDate ||
+      !newContractEndDate ||
+      newContractEndDate < newContractStartDate
     ) {
       setContractFormError(
-        "Внесете уникален број, добавувач, предмет, период и валидна вредност поголема од нула.",
+        "Внесете име, валиден износ, траење, година и валиден период.",
       )
       return
     }
 
-    setContracts((items) => [
-      {
-        id: contractNumber,
-        supplier: newContractSupplier.trim(),
-        subject: newContractSubject.trim(),
-        period: newContractPeriod.trim(),
-        value,
-        invoiced: 0,
-        status: "На проверка",
-      },
-      ...items,
-    ])
-    setContractModalOpen(false)
-    resetContractForm()
+    setIsSaving(true)
+    setContractFormError("")
+    try {
+      const response = await createContract({
+        contractName: newContractSupplier.trim(),
+        totalAmount: value,
+        durationYears: duration,
+        year,
+        startDate: newContractStartDate,
+        endDate: newContractEndDate,
+      })
+      setContracts((items) => [mapApiContract(response), ...items])
+      setContractModalOpen(false)
+      resetContractForm()
+    } catch (error) {
+      setContractFormError(
+        error instanceof Error
+          ? error.message
+          : "Договорот не може да се зачува.",
+      )
+    } finally {
+      setIsSaving(false)
+    }
   }
 
   const openInvoiceEditor = (invoice: Invoice) => {
@@ -445,50 +579,125 @@ export default function App() {
     setInvoiceModalOpen(true)
   }
 
-  const saveInvoiceDraft = () => {
+  const saveInvoiceDraft = async () => {
     const amount = Number(newInvoiceAmount.replace(",", "."))
     const contract = contracts.find((item) => item.id === newInvoiceContract)
     if (
-      !newInvoiceNumber.trim() ||
       !contract ||
       !Number.isFinite(amount) ||
-      amount <= 0
+      amount <= 0 ||
+      !newInvoiceDate
     ) {
       setInvoiceFormError(
-        "Внесете број, активен договор и валиден износ поголем од нула.",
+        "Изберете активен договор, внесете датум и валиден износ поголем од нула.",
       )
       return
     }
 
-    setInvoices((items) => {
-      const updatedInvoice: Invoice = {
-        id: newInvoiceNumber.trim(),
-        contractId: contract.id,
-        supplier: contract.supplier,
-        date: newInvoiceDate ? toDisplayDate(newInvoiceDate) : "Нацрт",
-        dueDate: newInvoiceDueDate
-          ? toDisplayDate(newInvoiceDueDate)
-          : "Не е внесено",
-        amount,
-        status:
-          items.find((item) => item.id === editingInvoiceId)?.status ??
-          "На проверка",
-      }
-
+    setIsSaving(true)
+    setInvoiceFormError("")
+    try {
       if (editingInvoiceId) {
-        return items.map((item) =>
-          item.id === editingInvoiceId ? updatedInvoice : item,
-        )
+        const existing = invoices.find((item) => item.id === editingInvoiceId)
+        if (existing?.backendId) {
+          if (!contract.backendId) {
+            setInvoiceFormError(
+              "Избраниот договор мора да постои во backend системот.",
+            )
+            setIsSaving(false)
+            return
+          }
+          const response = await updateInvoice(existing.backendId, {
+            amount,
+            date: newInvoiceDate,
+            contractId: contract.backendId!,
+          })
+          setInvoices((items) =>
+            items.map((item) =>
+              item.id === editingInvoiceId ? mapApiInvoice(response) : item,
+            ),
+          )
+        } else {
+          setInvoices((items) =>
+            items.map((item) =>
+              item.id === editingInvoiceId
+                ? {
+                    ...item,
+                    contractId: contract.id,
+                    supplier: contract.supplier,
+                    date: toDisplayDate(newInvoiceDate),
+                    amount,
+                  }
+                : item,
+            ),
+          )
+        }
+      } else if (contract.backendId) {
+        const response = await createInvoice({
+          amount,
+          date: newInvoiceDate,
+          contractId: contract.backendId,
+        })
+        setInvoices((items) => [mapApiInvoice(response), ...items])
+      } else {
+        setInvoices((items) => [
+          {
+            id:
+              newInvoiceNumber.trim() ||
+              `ФАК-2026-${String(items.length + 1).padStart(3, "0")}`,
+            contractId: contract.id,
+            supplier: contract.supplier,
+            date: toDisplayDate(newInvoiceDate),
+            dueDate: "Не е внесено",
+            amount,
+            status: "На проверка",
+          },
+          ...items,
+        ])
       }
+      setSaved(true)
+      window.setTimeout(() => {
+        setSaved(false)
+        resetInvoiceForm()
+        setInvoiceModalOpen(false)
+      }, 400)
+    } catch (error) {
+      setInvoiceFormError(
+        error instanceof Error
+          ? error.message
+          : "Фактурата не може да се зачува.",
+      )
+    } finally {
+      setIsSaving(false)
+    }
+  }
 
-      return [updatedInvoice, ...items]
-    })
-    setSaved(true)
-    window.setTimeout(() => {
-      setSaved(false)
-      resetInvoiceForm()
-      setInvoiceModalOpen(false)
-    }, 800)
+  const confirmDeleteInvoice = async () => {
+    if (!deleteInvoiceId) return
+
+    setIsSaving(true)
+    setAppError("")
+    try {
+      if (deleteInvoiceId.backendId) {
+        await deleteInvoice(deleteInvoiceId.backendId)
+      }
+      setInvoices((items) =>
+        items.filter((item) => item.id !== deleteInvoiceId.id),
+      )
+      setDeleteInvoiceId(null)
+    } catch (error) {
+      setAppError(
+        error instanceof Error
+          ? error.message
+          : "Фактурата не може да се избрише.",
+      )
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  if (isResetPasswordRoute) {
+    return <ResetPasswordPage token={passwordResetToken} />
   }
 
   if (authView === "login") {
@@ -504,17 +713,18 @@ export default function App() {
     return (
       <RegisterPage
         onNavigateToLogin={() => setAuthView("login")}
-        onRegisterSuccess={() => setAuthView("app")}
+        onRegisterSuccess={() => setAuthView("login")}
       />
     )
   }
 
-  const navigation: { id: Tab label: string icon: IconName }[] = [
+  const navigation: { id: Tab; label: string; icon: IconName }[] = [
     { id: "Dashboard", label: "Преглед", icon: "home" },
 
     { id: "Contracts", label: "Договори", icon: "file" },
 
     { id: "Invoices", label: "Фактури", icon: "wallet" },
+
   ]
 
   const pageTitle =
@@ -522,14 +732,18 @@ export default function App() {
       ? "Преглед на буџетот"
       : activeTab === "Contracts"
         ? "Договори"
-        : "Фактури"
+        : activeTab === "Invoices"
+          ? "Фактури"
+          : "Профил"
 
   const pageDescription =
     activeTab === "Dashboard"
       ? "Следете ја реализацијата на договорите, фактурите и буџетските средства."
       : activeTab === "Contracts"
         ? "Централен регистар на договори и нивната реализација."
-        : "Регистар на фактури поврзани со активни и завршени договори."
+        : activeTab === "Invoices"
+          ? "Регистар на фактури поврзани со активни и завршени договори."
+          : "Прегледајте ги податоците и безбедносните поставки на вашата сметка."
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-ink font-sans">
@@ -545,18 +759,33 @@ export default function App() {
           </span>
         </div>
         <div className="flex h-10 items-center gap-2 sm:gap-4">
-          <Button
-            ariaLabel="Известувања"
-            className="hidden size-10 place-items-center rounded-xl text-muted hover:bg-stone hover:text-ink sm:grid"
-          >
-            <Icon name="bell" size={19} />
-          </Button>
+          <div className="flex items-center gap-0.5">
+            <Button
+              ariaLabel="Известувања"
+              className="hidden size-10 place-items-center rounded-xl text-muted hover:bg-stone hover:text-ink sm:grid"
+            >
+              <Icon name="bell" size={19} />
+            </Button>
+            <Button
+              ariaLabel="Профил"
+              className="grid size-10 place-items-center rounded-xl text-muted hover:bg-stone hover:text-ink"
+              onClick={() => setActiveTab("Profile")}
+            >
+              <Icon name="user" size={19} />
+            </Button>
+          </div>
           <p className="hidden max-w-[180px] truncate text-sm font-semibold leading-none sm:block">
-            Кристијан Пешевски
+            {userProfile
+              ? `${userProfile.firstName} ${userProfile.lastName}`.trim()
+              : ""}
           </p>
           <Button
             className="flex h-10 items-center gap-1.5 rounded-xl border border-line bg-stone px-2.5 text-xs font-semibold hover:border-peach-deep hover:bg-peach-soft hover:text-peach-deep"
-            onClick={() => setAuthView("login")}
+            onClick={() => {
+              localStorage.removeItem("budget-api-token")
+              setUserProfile(null)
+              setAuthView("login")
+            }}
           >
             <Icon name="logout" size={14} />
             <span className="hidden sm:inline">Одјави се</span>
@@ -637,7 +866,7 @@ export default function App() {
                 </h1>
                 <p className="mt-1 text-sm text-muted">{pageDescription}</p>
               </div>
-              {activeTab !== "Dashboard" && (
+              {(activeTab === "Contracts" || activeTab === "Invoices") && (
                 <div className="flex w-full items-center rounded-2xl border border-line bg-white px-3 py-2 sm:w-72">
                   <Icon name="search" size={17} />
                   <input
@@ -650,6 +879,31 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            {appError && (
+              <div
+                className="flex items-center justify-between rounded-2xl border border-peach-soft bg-peach-soft px-4 py-3 text-sm font-semibold text-peach-deep"
+                role="alert"
+              >
+                <span>{appError}</span>
+                <Button
+                  ariaLabel="Затвори порака"
+                  className="grid size-8 place-items-center rounded-full hover:bg-white/60"
+                  onClick={() => setAppError("")}
+                >
+                  <Icon name="close" size={14} />
+                </Button>
+              </div>
+            )}
+
+            {isLoadingData && (
+              <p
+                aria-live="polite"
+                className="rounded-2xl border border-line bg-white px-4 py-3 text-sm text-muted"
+              >
+                Податоците се вчитуваат...
+              </p>
+            )}
 
             {activeTab === "Dashboard" && (
               <>
@@ -821,6 +1075,46 @@ export default function App() {
                     <Icon name="plus" size={15} /> Нов договор
                   </Button>
                 </div>
+                <div className="grid gap-3 border-b border-line bg-stone/30 p-5 sm:grid-cols-3 sm:p-6">
+                  <label className="text-xs font-semibold text-muted">
+                    Пребарај по број, име или предмет
+                    <input
+                      className="mt-1.5 w-full rounded-xl border border-line bg-white px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
+                      onChange={(event) => setQuery(event.target.value)}
+                      placeholder="пр. Cloud инфраструктура"
+                      value={query}
+                    />
+                  </label>
+                  <label className="text-xs font-semibold text-muted">
+                    Фискална година
+                    <select
+                      className="mt-1.5 w-full rounded-xl border border-line bg-white px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
+                      onChange={(event) => setContractYear(event.target.value)}
+                      value={contractYear}
+                    >
+                      <option value="Сите">Сите години</option>
+                      <option value="2026">2026</option>
+                      <option value="2025">2025</option>
+                    </select>
+                  </label>
+                  <label className="text-xs font-semibold text-muted">
+                    Статус
+                    <select
+                      className="mt-1.5 w-full rounded-xl border border-line bg-white px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
+                      onChange={(event) =>
+                        setContractStatus(
+                          event.target.value as "Сите" | Contract["status"],
+                        )
+                      }
+                      value={contractStatus}
+                    >
+                      <option value="Сите">Сите статуси</option>
+                      <option value="Активен">Активен</option>
+                      <option value="На проверка">На проверка</option>
+                      <option value="Завршен">Завршен</option>
+                    </select>
+                  </label>
+                </div>
                 <div className="hidden overflow-x-auto sm:block">
                   <table className="w-full min-w-[780px] text-left text-sm">
                     <thead className="border-b border-line bg-stone/50 text-xs font-semibold text-muted">
@@ -974,13 +1268,22 @@ export default function App() {
                             {formatMkd(invoice.amount)}
                           </td>
                           <td className="px-6 py-4 text-right">
-                            <Button
-                              ariaLabel={`Уреди ${invoice.id}`}
-                              className="rounded-lg px-2.5 py-1.5 text-xs font-semibold text-lime-deep hover:bg-lime-soft"
-                              onClick={() => openInvoiceEditor(invoice)}
-                            >
-                              Уреди
-                            </Button>
+                            <div className="flex justify-end gap-1">
+                              <Button
+                                ariaLabel={`Уреди ${invoice.id}`}
+                                className="rounded-lg px-2.5 py-1.5 text-xs font-semibold text-lime-deep hover:bg-lime-soft"
+                                onClick={() => openInvoiceEditor(invoice)}
+                              >
+                                Уреди
+                              </Button>
+                              <Button
+                                ariaLabel={`Избриши ${invoice.id}`}
+                                className="rounded-lg px-2.5 py-1.5 text-xs font-semibold text-peach-deep hover:bg-peach-soft"
+                                onClick={() => setDeleteInvoiceId(invoice)}
+                              >
+                                Избриши
+                              </Button>
+                            </div>
                           </td>
                         </tr>
                       ))}
@@ -1012,6 +1315,12 @@ export default function App() {
                           >
                             Уреди
                           </Button>
+                          <Button
+                            className="font-semibold text-peach-deep"
+                            onClick={() => setDeleteInvoiceId(invoice)}
+                          >
+                            Избриши
+                          </Button>
                         </span>
                       </div>
                     </div>
@@ -1024,6 +1333,8 @@ export default function App() {
                 )}
               </section>
             )}
+
+            {activeTab === "Profile" && <ProfilePage profile={userProfile} />}
           </div>
         </main>
       </div>
@@ -1112,49 +1423,62 @@ export default function App() {
         >
           <div className="grid gap-4 sm:grid-cols-2">
             <label className="text-xs font-semibold text-muted">
-              Број на договор
-              <input
-                className="mt-1.5 w-full rounded-xl border border-line px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
-                onChange={(event) => setNewContractNumber(event.target.value)}
-                placeholder="пр. ДОГ-2026-003"
-                value={newContractNumber}
-              />
-            </label>
-            <label className="text-xs font-semibold text-muted">
-              Добавувач
+              Име на договор
               <input
                 className="mt-1.5 w-full rounded-xl border border-line px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
                 onChange={(event) => setNewContractSupplier(event.target.value)}
-                placeholder="Име на добавувач"
+                placeholder="пр. Cloud инфраструктура"
                 value={newContractSupplier}
               />
             </label>
-            <label className="text-xs font-semibold text-muted sm:col-span-2">
-              Предмет на договорот
-              <input
-                className="mt-1.5 w-full rounded-xl border border-line px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
-                onChange={(event) => setNewContractSubject(event.target.value)}
-                placeholder="Краток опис на набавката или услугата"
-                value={newContractSubject}
-              />
-            </label>
             <label className="text-xs font-semibold text-muted">
-              Период
-              <input
-                className="mt-1.5 w-full rounded-xl border border-line px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
-                onChange={(event) => setNewContractPeriod(event.target.value)}
-                placeholder="пр. 01.07.2026 – 31.12.2026"
-                value={newContractPeriod}
-              />
-            </label>
-            <label className="text-xs font-semibold text-muted">
-              Вредност (МКД)
+              Вкупна вредност (МКД)
               <input
                 className="mt-1.5 w-full rounded-xl border border-line px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
                 inputMode="decimal"
                 onChange={(event) => setNewContractValue(event.target.value)}
                 placeholder="0,00"
                 value={newContractValue}
+              />
+            </label>
+            <label className="text-xs font-semibold text-muted">
+              Траење (години)
+              <input
+                className="mt-1.5 w-full rounded-xl border border-line px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
+                min="1"
+                onChange={(event) => setNewContractDuration(event.target.value)}
+                type="number"
+                value={newContractDuration}
+              />
+            </label>
+            <label className="text-xs font-semibold text-muted">
+              Фискална година
+              <input
+                className="mt-1.5 w-full rounded-xl border border-line px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
+                min="2000"
+                onChange={(event) => setNewContractYear(event.target.value)}
+                type="number"
+                value={newContractYear}
+              />
+            </label>
+            <label className="text-xs font-semibold text-muted">
+              Почетен датум
+              <input
+                className="mt-1.5 w-full rounded-xl border border-line px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
+                onChange={(event) =>
+                  setNewContractStartDate(event.target.value)
+                }
+                type="date"
+                value={newContractStartDate}
+              />
+            </label>
+            <label className="text-xs font-semibold text-muted">
+              Завршен датум
+              <input
+                className="mt-1.5 w-full rounded-xl border border-line px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
+                onChange={(event) => setNewContractEndDate(event.target.value)}
+                type="date"
+                value={newContractEndDate}
               />
             </label>
           </div>
@@ -1177,10 +1501,12 @@ export default function App() {
               Откажи
             </Button>
             <Button
-              className="flex-1 rounded-xl bg-ink px-4 py-3 text-sm font-semibold text-white"
+              className="flex-1 rounded-xl bg-ink px-4 py-3 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+              ariaLabel={isSaving ? "Зачувување" : "Зачувај договор"}
+              disabled={isSaving}
               onClick={saveContractDraft}
             >
-              Зачувај како нацрт
+              {isSaving ? "Се зачувува..." : "Зачувај договор"}
             </Button>
           </div>
         </Modal>
@@ -1197,15 +1523,6 @@ export default function App() {
           }
         >
           <div className="grid gap-4 sm:grid-cols-2">
-            <label className="text-xs font-semibold text-muted">
-              Број на фактура
-              <input
-                className="mt-1.5 w-full rounded-xl border border-line px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
-                onChange={(event) => setNewInvoiceNumber(event.target.value)}
-                placeholder="пр. ФАК-2026-113"
-                value={newInvoiceNumber}
-              />
-            </label>
             <label className="text-xs font-semibold text-muted">
               Договор
               <select
@@ -1230,15 +1547,6 @@ export default function App() {
                 onChange={(event) => setNewInvoiceDate(event.target.value)}
                 type="date"
                 value={newInvoiceDate}
-              />
-            </label>
-            <label className="text-xs font-semibold text-muted">
-              Доспева
-              <input
-                className="mt-1.5 w-full rounded-xl border border-line px-3 py-2.5 text-sm font-normal text-ink outline-none focus:border-ink"
-                onChange={(event) => setNewInvoiceDueDate(event.target.value)}
-                type="date"
-                value={newInvoiceDueDate}
               />
             </label>
             <label className="text-xs font-semibold text-muted sm:col-span-2">
@@ -1281,6 +1589,7 @@ export default function App() {
               className={`flex-1 rounded-xl px-4 py-3 text-sm font-semibold ${
                 saved ? "bg-lime text-ink" : "bg-ink text-white"
               }`}
+              disabled={isSaving}
               onClick={saveInvoiceDraft}
             >
               {saved ? (
@@ -1289,9 +1598,35 @@ export default function App() {
                 </span>
               ) : editingInvoiceId ? (
                 "Зачувај промени"
+              ) : isSaving ? (
+                "Се зачувува..."
               ) : (
-                "Зачувај како нацрт"
+                "Зачувај фактура"
               )}
+            </Button>
+          </div>
+        </Modal>
+      )}
+
+      {deleteInvoiceId && (
+        <Modal onClose={() => setDeleteInvoiceId(null)} title="Избриши фактура">
+          <p className="text-sm text-muted">
+            Дали сте сигурни дека сакате да ја избришете фактурата{" "}
+            <strong className="text-ink">{deleteInvoiceId.id}</strong>?
+          </p>
+          <div className="mt-5 flex gap-2">
+            <Button
+              className="flex-1 rounded-xl border border-line px-4 py-3 text-sm font-semibold text-muted"
+              onClick={() => setDeleteInvoiceId(null)}
+            >
+              Откажи
+            </Button>
+            <Button
+              className="flex-1 rounded-xl bg-peach-deep px-4 py-3 text-sm font-semibold text-white disabled:opacity-60"
+              disabled={isSaving}
+              onClick={confirmDeleteInvoice}
+            >
+              {isSaving ? "Се брише..." : "Избриши"}
             </Button>
           </div>
         </Modal>
