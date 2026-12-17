@@ -7,11 +7,59 @@ interface FieldValidationError {
 interface ErrorResponse {
   message?: string
 
+  status?: number
+
+  error?: string
+
   fieldErrors?: FieldValidationError[]
 }
 
 interface LoginResponse {
   token: string
+}
+
+interface MessageResponse {
+  message: string
+}
+
+export interface UserProfileResponse {
+  firstName: string
+  lastName: string
+  email: string
+}
+
+export interface ContractResponse {
+  id: number
+  contractName: string
+  totalAmount: string | number
+  remainingAmount: string | number
+  durationYears: number
+  year: number
+  startDate: string
+  endDate: string
+}
+
+export interface InvoiceResponse {
+  id: number
+  amount: string | number
+  date: string
+  contractId: number
+  contractName: string
+}
+
+export interface ContractRequest {
+  contractName: string
+  totalAmount: number
+  durationYears: number
+  year: number
+  startDate: string
+  endDate: string
+}
+
+export interface InvoiceRequest {
+  amount: number
+  date: string
+  contractId: number
 }
 
 interface RegistrationRequest {
@@ -46,12 +94,20 @@ const request = async <T,>(
   let response: Response
 
   try {
+    const token = localStorage.getItem("budget-api-token")
+    const isPublicAuthRequest =
+      path === "/api/auth/login" ||
+      path === "/api/auth/register" ||
+      path === "/api/auth/forgot-password" ||
+      path === "/api/auth/reset-password"
+
     response = await fetch(`${API_URL}${path}`, {
       ...options,
-
       headers: {
         "Content-Type": "application/json",
-
+        ...(token && !isPublicAuthRequest
+          ? { Authorization: `Bearer ${token}` }
+          : {}),
         ...options.headers,
       },
     })
@@ -70,6 +126,14 @@ const request = async <T,>(
       throw new ApiError("Настана неочекувана грешка. Обидете се повторно.")
     }
 
+    if (
+      (response.status === 401 || response.status === 403) &&
+      path !== "/api/auth/login"
+    ) {
+      localStorage.removeItem("budget-api-token")
+      throw new ApiError("Најавете се за да продолжите.")
+    }
+
     const fieldMessage = errorResponse.fieldErrors
 
       ?.map((error) => error.message)
@@ -78,11 +142,18 @@ const request = async <T,>(
 
       .join(" ")
 
-    throw new ApiError(
-      fieldMessage || errorResponse.message || "Барањето не може да се заврши.",
+    const message =
+      fieldMessage ||
+      errorResponse.message ||
+      (path === "/api/auth/login" && response.status === 401
+        ? "Е-поштата или лозинката не се точни."
+        : "Барањето не може да се заврши.")
 
-      errorResponse.fieldErrors,
-    )
+    throw new ApiError(message, errorResponse.fieldErrors)
+  }
+
+  if (response.status === 204) {
+    return undefined as T
   }
 
   return (await response.json()) as T
@@ -100,4 +171,58 @@ export const registerUser = (payload: RegistrationRequest) =>
     body: JSON.stringify(payload),
 
     method: "POST",
+  })
+
+export const requestPasswordReset = (email: string) =>
+  request<MessageResponse>("/api/auth/forgot-password", {
+    body: JSON.stringify({ email }),
+    method: "POST",
+  })
+
+export const resetPassword = (
+  token: string,
+  password: string,
+  confirmPassword: string,
+) =>
+  request<MessageResponse>("/api/auth/reset-password", {
+    body: JSON.stringify({ token, password, confirmPassword }),
+    method: "POST",
+  })
+
+export const getCurrentUser = () =>
+  request<UserProfileResponse>("/api/auth/me", {
+    method: "GET",
+  })
+
+export const getAllContracts = () =>
+  request<ContractResponse[]>("/api/contracts", {
+    method: "GET",
+  })
+
+export const createContract = (payload: ContractRequest) =>
+  request<ContractResponse>("/api/contracts", {
+    body: JSON.stringify(payload),
+    method: "POST",
+  })
+
+export const getAllInvoices = () =>
+  request<InvoiceResponse[]>("/api/invoices", {
+    method: "GET",
+  })
+
+export const createInvoice = (payload: InvoiceRequest) =>
+  request<InvoiceResponse>("/api/invoices", {
+    body: JSON.stringify(payload),
+    method: "POST",
+  })
+
+export const updateInvoice = (id: number, payload: InvoiceRequest) =>
+  request<InvoiceResponse>(`/api/invoices/${id}`, {
+    body: JSON.stringify(payload),
+    method: "PUT",
+  })
+
+export const deleteInvoice = (id: number) =>
+  request<void>(`/api/invoices/${id}`, {
+    method: "DELETE",
   })
