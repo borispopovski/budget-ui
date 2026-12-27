@@ -26,6 +26,27 @@ export interface UserProfileResponse {
   firstName: string
   lastName: string
   email: string
+  role: "ROLE_USER" | "ROLE_ADMINISTRATOR"
+}
+
+export interface AnnualBudgetResponse {
+  id: number
+  fiscalYear: number
+  amount: string | number
+  sourceReference: string
+  notes: string | null
+  status: "DRAFT" | "APPROVED"
+  createdByEmail: string
+  createdAt: string
+  approvedByEmail: string | null
+  approvedAt: string | null
+}
+
+export interface AnnualBudgetRequest {
+  fiscalYear: number
+  amount: number
+  sourceReference: string
+  notes: string
 }
 
 export interface ContractResponse {
@@ -54,6 +75,16 @@ export interface ContractRequest {
   year: number
   startDate: string
   endDate: string
+}
+
+export interface PagedResponse<T> {
+  content: T[]
+  page: number
+  size: number
+  totalElements: number
+  totalPages: number
+  first: boolean
+  last: boolean
 }
 
 export interface InvoiceRequest {
@@ -118,20 +149,20 @@ const request = async <T,>(
   }
 
   if (!response.ok) {
+    if (response.status === 401 && path !== "/api/auth/login") {
+      localStorage.removeItem("budget-api-token")
+      throw new ApiError("Најавете се за да продолжите.")
+    }
+    if (response.status === 403) {
+      throw new ApiError("Немате дозвола за оваа операција.")
+    }
+
     let errorResponse: ErrorResponse = {}
 
     try {
       errorResponse = ((await response.json()) as ErrorResponse)
     } catch {
       throw new ApiError("Настана неочекувана грешка. Обидете се повторно.")
-    }
-
-    if (
-      (response.status === 401 || response.status === 403) &&
-      path !== "/api/auth/login"
-    ) {
-      localStorage.removeItem("budget-api-token")
-      throw new ApiError("Најавете се за да продолжите.")
     }
 
     const fieldMessage = errorResponse.fieldErrors
@@ -194,6 +225,22 @@ export const getCurrentUser = () =>
     method: "GET",
   })
 
+export const getAnnualBudgets = () =>
+  request<AnnualBudgetResponse[]>("/api/budgets", {
+    method: "GET",
+  })
+
+export const createAnnualBudget = (payload: AnnualBudgetRequest) =>
+  request<AnnualBudgetResponse>("/api/budgets", {
+    body: JSON.stringify(payload),
+    method: "POST",
+  })
+
+export const approveAnnualBudget = (id: number) =>
+  request<AnnualBudgetResponse>(`/api/budgets/${id}/approve`, {
+    method: "POST",
+  })
+
 export const getAllContracts = () =>
   request<ContractResponse[]>("/api/contracts", {
     method: "GET",
@@ -205,10 +252,41 @@ export const createContract = (payload: ContractRequest) =>
     method: "POST",
   })
 
+export const updateContract = (id: number, payload: ContractRequest) =>
+  request<ContractResponse>(`/api/contracts/${id}`, {
+    body: JSON.stringify(payload),
+    method: "PUT",
+  })
+
+export const deleteContract = (id: number) =>
+  request<void>(`/api/contracts/${id}`, {
+    method: "DELETE",
+  })
+
+export const getContractsPage = (
+  page: number,
+  size: number,
+  search = "",
+) =>
+  request<PagedResponse<ContractResponse>>(
+    `/api/contracts/paged?page=${page}&size=${size}&search=${encodeURIComponent(search)}`,
+    { method: "GET" },
+  )
+
 export const getAllInvoices = () =>
   request<InvoiceResponse[]>("/api/invoices", {
     method: "GET",
   })
+
+export const getInvoicesPage = (
+  page: number,
+  size: number,
+  search = "",
+) =>
+  request<PagedResponse<InvoiceResponse>>(
+    `/api/invoices/paged?page=${page}&size=${size}&search=${encodeURIComponent(search)}`,
+    { method: "GET" },
+  )
 
 export const createInvoice = (payload: InvoiceRequest) =>
   request<InvoiceResponse>("/api/invoices", {
